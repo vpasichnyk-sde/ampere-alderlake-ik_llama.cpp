@@ -77,7 +77,7 @@ jobs:
           gh release download $env:CACHE_RELEASE --repo "${{ github.repository }}" --pattern $asset --dir C:\sc-dl --clobber
           if ($LASTEXITCODE -eq 0 -and (Test-Path "C:\sc-dl\$asset")) {
             tar -xzf "C:\sc-dl\$asset" -C $env:SCCACHE_DIR
-            "restored $asset: {0:N0} MB" -f ((Get-ChildItem $env:SCCACHE_DIR -Recurse -File | Measure-Object Length -Sum).Sum / 1MB)
+            "restored ${asset}: {0:N0} MB" -f ((Get-ChildItem $env:SCCACHE_DIR -Recurse -File | Measure-Object Length -Sum).Sum / 1MB)
           } else { "no cache asset $asset yet - cold build" }
           sccache --start-server
           sccache --zero-stats
@@ -87,7 +87,15 @@ jobs:
         uses: Jimver/cuda-toolkit@v0.2.36
         with:
           cuda: ${{ inputs.cuda_version }}
-          method: local          # full install: slower, but no guessing of CUDA 13 sub-package names
+          # Minimal set, from the "CUDA usage report" of run 47484827489 (full install):
+          #   tools: nvcc.exe, cudafe++, ptxas, fatbinary, nvlink (bin) + cicc (nvvm)  -> nvcc
+          #   headers: cuda_runtime/fp16/bf16, crt/*, cooperative_groups, pipeline     -> cudart (+ nvcc for crt)
+          #   cublas_api.h + cublas/cublasLt import libs                              -> cublas_dev
+          #   nvtx3 headers                                                           -> nvtx
+          #   ggml.dll imports cublas64_13 + cublasLt64_13 only (cudart is linked statically) -> cublas
+          #   no CUB/Thrust/libcu++ headers used -> thrust not needed; Ninja -> no visual_studio_integration
+          method: network
+          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "nvtx"]'
           use-github-cache: true
 
       - name: MSVC developer environment
