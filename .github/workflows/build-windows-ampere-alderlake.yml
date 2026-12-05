@@ -94,8 +94,10 @@ jobs:
           #   nvtx3 headers                                                           -> nvtx
           #   ggml.dll imports cublas64_13 + cublasLt64_13 only (cudart is linked statically) -> cublas
           #   no CUB/Thrust/libcu++ headers used -> thrust not needed; Ninja -> no visual_studio_integration
+          # CUDA 13 split the compiler: crt/ headers and nvvm (cicc) are separate sub-packages from nvcc
+          # (run 47494372711 failed with "Cannot open include file: 'crt/host_config.h'" without them).
           method: network
-          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "nvtx"]'
+          sub-packages: '["nvcc", "crt", "nvvm", "cudart", "cublas", "cublas_dev", "nvtx"]'
           use-github-cache: true
 
       - name: MSVC developer environment
