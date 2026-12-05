@@ -47,6 +47,12 @@ jobs:
       CUDA_ARCH: ${{ inputs.cuda_arch }}
       FA_ALL: ${{ inputs.fa_all_quants && 'ON' || 'OFF' }}
       CUDA_VER: ${{ inputs.cuda_version }}
+      # compile cache: local disk, persisted as an asset of the service release "sccache-cache" (no 7-day expiry)
+      SCCACHE_DIR: C:\sccache
+      SCCACHE_CACHE_SIZE: 4G
+      SCCACHE_IDLE_TIMEOUT: '0'
+      CACHE_RELEASE: sccache-cache
+      GH_TOKEN: ${{ github.token }}
 
     steps:
       - name: Checkout
@@ -54,6 +60,27 @@ jobs:
         with:
           ref: ${{ inputs.ref }}
           fetch-depth: 1
+
+      - name: Install sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+        with:
+          version: v0.20.1
+
+      - name: Restore compile cache from release
+        id: cache_restore
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $asset = "sccache-win-cuda$env:CUDA_VER-$($env:CUDA_ARCH -replace '[^\w.]','')-fa$env:FA_ALL.tar.gz"
+          "asset=$asset" | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
+          New-Item -ItemType Directory -Force $env:SCCACHE_DIR, C:\sc-dl | Out-Null
+          gh release download $env:CACHE_RELEASE --repo "${{ github.repository }}" --pattern $asset --dir C:\sc-dl --clobber
+          if ($LASTEXITCODE -eq 0 -and (Test-Path "C:\sc-dl\$asset")) {
+            tar -xzf "C:\sc-dl\$asset" -C $env:SCCACHE_DIR
+            "restored $asset: {0:N0} MB" -f ((Get-ChildItem $env:SCCACHE_DIR -Recurse -File | Measure-Object Length -Sum).Sum / 1MB)
+          } else { "no cache asset $asset yet - cold build" }
+          sccache --start-server
+          sccache --zero-stats
 
       - name: Install CUDA Toolkit
         id: cuda
@@ -93,6 +120,7 @@ jobs:
             -DCMAKE_C_FLAGS="$cflags" `
             -DCMAKE_CXX_FLAGS="/EHsc $cflags" `
             -DCMAKE_CUDA_STANDARD=17 `
+            -DCMAKE_CUDA_FLAGS="-diag-suppress=177,221" `
             -DCMAKE_CUDA_ARCHITECTURES="$env:CUDA_ARCH" `
             -DGGML_CUDA=ON `
             -DGGML_CUDA_FA_ALL_QUANTS="$env:FA_ALL" `
@@ -103,7 +131,10 @@ jobs:
             -DGGML_OPENMP=ON `
             -DGGML_SCHED_MAX_COPIES=1 `
             -DLLAMA_CURL=OFF `
-            -DLLAMA_BUILD_TESTS=OFF
+            -DLLAMA_BUILD_TESTS=OFF `
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache `
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache `
+            -DCMAKE_CUDA_COMPILER_LAUNCHER=sccache
           if ($LASTEXITCODE -ne 0) { throw "cmake configure failed ($LASTEXITCODE)" }
 
       - name: Build
@@ -111,7 +142,58 @@ jobs:
         run: |
           $targets = 'llama-server','llama-cli','llama-bench','llama-sweep-bench','llama-quantize','llama-gguf-split','llama-perplexity','llama-imatrix'
           cmake --build $env:BUILD_DIR --config Release -j 4 --target $targets
-          if ($LASTEXITCODE -ne 0) { throw "build failed ($LASTEXITCODE)" }
+          $rc = $LASTEXITCODE
+          sccache --show-stats
+          if ($rc -ne 0) { throw "build failed ($rc)" }
+
+      - name: Save compile cache to release (also after failure or cancel)
+        if: always() && steps.cache_restore.outputs.asset != ''
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          sccache --show-stats
+          sccache --stop-server
+          $asset = "${{ steps.cache_restore.outputs.asset }}"
+          $files = Get-ChildItem $env:SCCACHE_DIR -Recurse -File -ErrorAction SilentlyContinue
+          if (-not $files) { "cache dir empty - nothing to save"; exit 0 }
+          "cache: {0} files, {1:N0} MB" -f $files.Count, (($files | Measure-Object Length -Sum).Sum / 1MB)
+          tar -czf "C:\$asset" -C $env:SCCACHE_DIR .
+          "archive: {0:N0} MB" -f ((Get-Item "C:\$asset").Length / 1MB)
+          gh release view $env:CACHE_RELEASE --repo "${{ github.repository }}" *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $env:CACHE_RELEASE --repo "${{ github.repository }}" --prerelease `
+              --title 'sccache compile cache (service release, not a build)' `
+              --notes 'Compile cache for the Windows build workflow. One asset per CUDA version / arch / FA option. Safe to delete: the next build is then a cold one.'
+          }
+          gh release upload $env:CACHE_RELEASE "C:\$asset" --repo "${{ github.repository }}" --clobber
+
+      - name: CUDA usage report (which CUDA parts the build really needs)
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $cuda = $env:CUDA_PATH.TrimEnd('\')
+          "== CUDA_PATH: $cuda"
+          "== top-level folders of the installed toolkit:"
+          Get-ChildItem $cuda -Directory | ForEach-Object Name
+          "== CUDA/NVIDIA DLL imports of the built binaries:"
+          Get-ChildItem "$env:BUILD_DIR/bin" -File | Where-Object { $_.Extension -in '.exe','.dll' } | ForEach-Object {
+            $imp = dumpbin /nologo /dependents $_.FullName | Select-String '\.dll\s*$' | ForEach-Object { $_.Line.Trim() } | Where-Object { $_ -match '^(cu|nv)' }
+            if ($imp) { "  $($_.Name): $($imp -join ', ')" } }
+          "== imports of the CUDA DLLs we ship:"
+          Get-ChildItem "$cuda\bin" -Recurse -File -Include 'cudart64_*.dll','cublas64_*.dll','cublasLt64_*.dll' | ForEach-Object {
+            "  $($_.FullName.Substring($cuda.Length)): " + ((dumpbin /nologo /dependents $_.FullName | Select-String '\.dll\s*$' | ForEach-Object { $_.Line.Trim() }) -join ', ') }
+          "== CUDA headers used by compiled sources (ninja deps), grouped by include sub-folder:"
+          Push-Location $env:BUILD_DIR
+          $esc = [regex]::Escape(($cuda -replace '\\','/').ToLower())
+          ninja -t deps | ForEach-Object { ($_ -replace '\\','/').Trim().ToLower() } | Where-Object { $_ -match "^$esc/" } |
+            ForEach-Object { ($_ -replace "^$esc/", '') -replace '^(include/[^/]+(/[^/]+)?).*$', '$1' } |
+            Group-Object | Sort-Object Count -Descending | ForEach-Object { "  {0,6}  {1}" -f $_.Count, $_.Name }
+          "== CUDA libraries on link lines:"
+          ninja -t commands | Select-String -Pattern '[\w.-]+\.lib' -AllMatches | ForEach-Object { $_.Matches.Value } |
+            Where-Object { $_ -match '^(cuda|cudart|cublas|cublasLt|nvrtc|nvJitLink|nvml|nvptxcompiler)' } | Sort-Object -Unique | ForEach-Object { "  $_" }
+          "== CUDA tools invoked (nvcc pipeline):"
+          Get-ChildItem "$cuda\bin", "$cuda\nvvm\bin" -Recurse -File -Include 'nvcc.exe','cicc.exe','ptxas.exe','fatbinary.exe','nvlink.exe','cudafe++.exe' -ErrorAction SilentlyContinue | ForEach-Object { "  " + $_.FullName.Substring($cuda.Length) }
+          Pop-Location
 
       - name: Package
         id: pkg
